@@ -4,7 +4,7 @@
 
 只依赖: torch、transformers>=5.9（自带对话模板）、pillow、accelerate、deepspeed；LoRA 需要 peft。
 
-数据: jsonl，每行一条样本，格式与 train_swift.py 完全相同（ms-swift 的 Agent 多模态格式），
+数据: jsonl 或 json 文件，每条样本的格式与 train_swift.py 完全相同（ms-swift 的 Agent 多模态格式），
       本脚本会把它转换成 OpenAI 消息格式，再交给模型自带的对话模板渲染:
 
   {"tools": "[{\\"type\\": \\"function\\", \\"function\\": {\\"name\\": \\"get_weather\\", \\"parameters\\": {...}}}]",
@@ -16,6 +16,7 @@
      {"role": "assistant", "content": "图中是上海外滩，当地目前小雨，气温 18℃。"}]}
 
   图片路径支持本地路径、http(s) 链接和 base64 data URI。
+  工具也可以返回图片: 在 tool_response 的 JSON 字符串里用 "<image>" 占位，并把图片路径按顺序追加到 images。
   注意: 同一批里不能混放带图片和纯文本的样本，所以数据里两种都有时请保持 --batch_size 1（默认值）。
 
 启动:
@@ -77,9 +78,19 @@ def log(*parts):
 # ---------------------------------------------------------------- 数据处理
 
 def load_jsonl(path):
-    rows = []
+    """读取训练数据：jsonl（每行一条样本）或带缩进的 json 数组文件。"""
     with open(path, encoding='utf-8') as f:
-        for no, line in enumerate(f, 1):
+        text = f.read()
+    rows = []
+    if text.lstrip().startswith('['):  # json 数组，整体解析
+        try:
+            rows = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise SystemExit(f'{path} 不是合法的 JSON 文件: {e}')
+        if not isinstance(rows, list):
+            raise SystemExit(f'{path} 的顶层必须是数组')
+    else:  # jsonl，逐行解析
+        for no, line in enumerate(text.splitlines(), 1):
             line = line.strip()
             if not line:
                 continue
@@ -126,7 +137,12 @@ def to_openai(sample):
             else:
                 msgs.append({'role': 'assistant', 'content': '', 'tool_calls': [tc], '_tool_calls_only': True})
         elif role in ('tool_response', 'tool'):
-            msgs.append({'role': 'tool', 'content': content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)})
+            # 工具返回里带 <image> 时，上面已经把 content 转成图文列表，直接保留，让对话模板把图片插到对应位置
+            if isinstance(content, (str, list)):
+                tool_content = content
+            else:
+                tool_content = json.dumps(content, ensure_ascii=False)
+            msgs.append({'role': 'tool', 'content': tool_content})
         else:
             msgs.append({'role': role, 'content': content})
     for m in msgs:

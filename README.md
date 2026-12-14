@@ -42,7 +42,7 @@ pip install git+https://github.com/Dao-AILab/causal-conv1d --no-build-isolation
 
 ## 数据格式
 
-每行一条样本的 jsonl 文件。`tools` 是工具定义的 JSON 字符串，`tool_call` 和 `tool_response` 的内容也是 JSON 字符串。文本里的 `<image>` 和 `images` 列表按顺序一一对应。
+训练数据是 jsonl 文件（每行一条样本），也可以是带缩进的 json 数组文件，三个脚本都能直接读取。`tools` 是工具定义的 JSON 字符串，`tool_call` 和 `tool_response` 的内容也是 JSON 字符串。文本里的 `<image>` 和 `images` 列表按顺序一一对应。
 
 ```json
 {"tools": "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}]",
@@ -56,22 +56,37 @@ pip install git+https://github.com/Dao-AILab/causal-conv1d --no-build-isolation
 
 不需要工具调用时，去掉 `tools` 字段，`messages` 里只放 `user` 和 `assistant` 即可。连续的多条 `tool_call` 会被当作并行工具调用处理。
 
+**工具返回图片。** 在 `tool_response` 的 JSON 字符串里用 `<image>` 占位，再把图片路径按顺序追加到 `images`。`<image>` 可以出现在 `messages` 的任何位置，三个脚本都按出现顺序和 `images` 对应：
+
+```json
+{"tools": "[{\"type\": \"function\", \"function\": {\"name\": \"plot_category_share\", \"description\": \"按时间范围统计各品类销量并生成占比饼图，返回图片\", \"parameters\": {\"type\": \"object\", \"properties\": {\"start_date\": {\"type\": \"string\"}, \"end_date\": {\"type\": \"string\"}}, \"required\": [\"start_date\", \"end_date\"]}}}]",
+ "images": ["data/images/category_share.png"],
+ "messages": [
+   {"role": "user", "content": "帮我生成上个月各品类销量占比的饼图"},
+   {"role": "tool_call", "content": "{\"name\": \"plot_category_share\", \"arguments\": {\"start_date\": \"2026-11-01\", \"end_date\": \"2026-11-30\"}}"},
+   {"role": "tool_response", "content": "{\"status\": \"success\", \"title\": \"2026年11月各品类销量占比\", \"image\": \"<image>\"}"},
+   {"role": "assistant", "content": "已生成上个月各品类销量占比的饼图。其中服饰占 45%，占比最高；其次是数码 30%、食品 15%、美妆 10%。"}]}
+```
+
+如果用户上传了一张图，工具又返回了一张图，`images` 里就按对话中出现的先后顺序放两个路径。
+
 `train_torch.py` 和 `train_p800.py` 的图片路径支持本地路径、http(s) 链接和 base64 data URI。`train_swift.py` 由 ms-swift 读取图片，支持哪些来源取决于 ms-swift。
 
 ## 示例数据集
 
-`data/example.jsonl` 是一个可以直接用来试跑的 3 条样本的小数据集，配图在 `data/images/` 下：
+`data/example.json` 是一个可以直接用来试跑的 4 条样本的小数据集，带缩进、中文内容，方便直接阅读。`data/example.jsonl` 是同一份数据的单行版本，内容完全相同。配图在 `data/images/` 下：
 
 | 样本 | 内容 | 演示的写法 |
 |---|---|---|
 | 1 | 看柱状图找出销售额最高的季度，再把结论写入报表 | 两轮对话，第一轮只看图回答，第二轮调用工具 |
-| 2 | 看 7 天订单折线图，先查库存，再创建补货单 | 一轮里先后调用两个不同的工具 |
-| 3 | 同时查询两个城市的天气 | 没有图片的纯文本样本，一次并行调用两个工具 |
+| 2 | 让工具生成各品类销量占比的饼图，再描述这张图 | 工具返回一张新图片，用户没有上传图片 |
+| 3 | 看 7 天订单折线图，先查库存，再创建补货单 | 一轮里先后调用两个不同的工具 |
+| 4 | 同时查询两个城市的天气 | 没有图片的纯文本样本，一次并行调用两个工具 |
 
-用这个数据集试跑：
+用这个数据集试跑（`.json` 和 `.jsonl` 都可以直接传给脚本）：
 
 ```bash
-python train_torch.py --data data/example.jsonl --epochs 1
+python train_torch.py --data data/example.json --epochs 1
 ```
 
 样本里的图片路径是相对仓库根目录的，请在仓库根目录下启动，或者把路径改成绝对路径。第 3 条样本没有图片，所以这个数据集必须保持 `--batch_size 1`（默认值）。
