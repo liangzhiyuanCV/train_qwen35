@@ -58,6 +58,24 @@ pip install git+https://github.com/Dao-AILab/causal-conv1d --no-build-isolation
 
 `train_torch.py` 和 `train_p800.py` 的图片路径支持本地路径、http(s) 链接和 base64 data URI。`train_swift.py` 由 ms-swift 读取图片，支持哪些来源取决于 ms-swift。
 
+## 示例数据集
+
+`data/example.jsonl` 是一个可以直接用来试跑的 3 条样本的小数据集，配图在 `data/images/` 下：
+
+| 样本 | 内容 | 演示的写法 |
+|---|---|---|
+| 1 | 看柱状图找出销售额最高的季度，再把结论写入报表 | 两轮对话，第一轮只看图回答，第二轮调用工具 |
+| 2 | 看 7 天订单折线图，先查库存，再创建补货单 | 一轮里先后调用两个不同的工具 |
+| 3 | 同时查询两个城市的天气 | 没有图片的纯文本样本，一次并行调用两个工具 |
+
+用这个数据集试跑：
+
+```bash
+python train_torch.py --data data/example.jsonl --epochs 1
+```
+
+样本里的图片路径是相对仓库根目录的，请在仓库根目录下启动，或者把路径改成绝对路径。第 3 条样本没有图片，所以这个数据集必须保持 `--batch_size 1`（默认值）。
+
 ## 启动训练
 
 **`train_swift.py`**
