@@ -26,6 +26,9 @@
 损失掩码: 只对 assistant 回复（含工具调用）计算 loss；system、user、工具返回、
           以及回复开头的 <|im_start|>assistant\\n 和空的 <think></think> 块不计 loss。
           启动时会自检：逐段拼接的编码结果必须与整条编码完全一致，否则直接报错退出。
+
+显存日志: 每处理完一个批次打印一次显存（已分配 / 本批峰值 / 预留）以及该批次的 token 数和图片数，
+          --mem_log_steps N 控制打印间隔，0 为不打印；显存不足时会打印出错批次的规模。
 """
 import argparse
 import base64
@@ -35,6 +38,7 @@ import math
 import os
 import re
 import sys
+import time
 import urllib.request
 
 import torch
@@ -268,6 +272,70 @@ def make_collator(pad_id):
 
 # ---------------------------------------------------------------- 训练
 
+# ---------------------------------------------------------------- 显存日志
+
+class MemoryLogger:
+    """每处理完一个批次打印一次显存，只统计 0 号进程所在的那张卡。"""
+
+    def __init__(self, device_type, every):
+        self.mod = getattr(torch, device_type, None) if device_type in ('cuda', 'xpu') else None
+        self.every = max(0, every)
+        self.n = 0  # 已完成的批次数
+        self.peak = 0.0  # 训练期间的显存峰值
+        self.last = (0, 0)  # 最近一个批次的 (token 数, 图片数)
+        self.ok = self.mod is not None and hasattr(self.mod, 'memory_allocated')
+        self.warned = False
+
+    def _gb(self, fn):
+        try:
+            return fn() / 1024 ** 3
+        except Exception:
+            return 0.0
+
+    def note(self, inputs):
+        """记住正在处理的批次规模，显存不足时用它判断是哪类样本。"""
+        ids = inputs.get('input_ids') if isinstance(inputs, dict) else None
+        grid = inputs.get('image_grid_thw') if isinstance(inputs, dict) else None
+        self.last = (int(ids.shape[1]) if ids is not None else 0,
+                     int(grid.shape[0]) if grid is not None else 0)
+
+    def log_batch(self):
+        self.n += 1
+        if self.every == 0 or self.n % self.every != 0:
+            return
+        if not self.ok:
+            if not self.warned:
+                self.warned = True
+                log('当前设备的 PyTorch 不提供显存查询接口，无法打印显存日志。')
+            return
+        used = self._gb(self.mod.memory_allocated)
+        reserved = self._gb(getattr(self.mod, 'memory_reserved', lambda: 0))
+        peak = self._gb(getattr(self.mod, 'max_memory_allocated', lambda: 0))
+        self.peak = max(self.peak, peak)
+        reset = getattr(self.mod, 'reset_peak_memory_stats', None)
+        if reset is not None:
+            try:
+                reset()
+            except Exception:
+                pass
+        log(f'{time.strftime("%H:%M:%S")} 批次 {self.n} | 本批 {self.last[0]} token、{self.last[1]} 张图 | '
+            f'已分配 {used:.1f} GB | 本批峰值 {peak:.1f} GB | 预留 {reserved:.1f} GB')
+
+
+class MemoryTrainer(Trainer):
+    """在每个批次的前向和反向结束后记录显存。"""
+
+    mem_logger = None
+
+    def training_step(self, model, inputs, *args, **kwargs):
+        if self.mem_logger is not None:
+            self.mem_logger.note(inputs)
+        loss = super().training_step(model, inputs, *args, **kwargs)
+        if self.mem_logger is not None:
+            self.mem_logger.log_batch()
+        return loss
+
+
 def main():
     maybe_relaunch()
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
@@ -290,6 +358,8 @@ def main():
     p.add_argument('--resume', default=None, help='从该 checkpoint 目录继续训练')
     p.add_argument('--save_optimizer', action='store_true', help='保存 checkpoint 时连同优化器状态一起保存')
     p.add_argument('--check', type=int, default=8, help='启动时自检的样本数')
+    p.add_argument('--mem_log_steps', type=int, default=1,
+                   help='每隔多少个批次打印一次显存，0 为不打印（默认每个批次都打印）')
     p.add_argument('--cpu', action='store_true', help='强制用 CPU 训练（仅用于小模型冒烟测试）')
     args = p.parse_args()
     is_lora = args.mode == 'lora'
@@ -340,9 +410,18 @@ def main():
         report_to='none',
         seed=42,
     )
-    trainer = Trainer(model=model, args=targs, train_dataset=dataset,
-                      data_collator=make_collator(dataset.pad_id))
-    trainer.train(resume_from_checkpoint=args.resume)
+    trainer = MemoryTrainer(model=model, args=targs, train_dataset=dataset,
+                            data_collator=make_collator(dataset.pad_id))
+    mem = MemoryLogger('cpu' if args.cpu else 'cuda', args.mem_log_steps)
+    trainer.mem_logger = mem
+    try:
+        trainer.train(resume_from_checkpoint=args.resume)
+    except RuntimeError as e:
+        if 'out of memory' in str(e).lower():
+            log(f'显存不足。已成功处理 {mem.n} 个批次；出错的是第 {mem.n + 1} 个批次，'
+                f'{mem.last[0]} token、{mem.last[1]} 张图；此前记录到的显存峰值 {mem.peak:.1f} GB。')
+        raise
+    log(f'训练期间的显存峰值: {mem.peak:.1f} GB')
     trainer.save_model(args.output_dir)
     processor.save_pretrained(args.output_dir)
     log(f'训练完成，结果已保存到 {args.output_dir}')
